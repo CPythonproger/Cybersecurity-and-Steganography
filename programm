@@ -1,0 +1,378 @@
+
+import hashlib
+import os
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from datetime import datetime
+from tkinter import messagebox
+from tkinter import ttk
+
+import torch
+from diffusers import DPMSolverMultistepScheduler, StableDiffusion3Pipeline
+from huggingface_hub import login
+
+# --- Константы ---
+MODEL_OPTIONS = [
+    ("Stable Diffusion 3.5 Medium", "stabilityai/stable-diffusion-3.5-medium"),
+    ("Stable Diffusion 3.5 Large", "stabilityai/stable-diffusion-3.5-large"),
+    ("Stable Diffusion 3.5 Large Turbo", "stabilityai/stable-diffusion-3.5-large-turbo"),
+]
+NUM_INFERENCE_STEPS = 20
+PROMPT_DISPLAY_MAX_LEN = 60
+
+# Тёмная тема: кнопки синие, прогресс-бар зелёный, поле ввода светло-серое
+THEME = {
+    "bg": "#252526",
+    "fg": "#ffffff",
+    "entry_bg": "#d4d4d4",
+    "entry_fg": "#1a1a1a",
+    "button_bg": "#0e639c",
+    "button_fg": "#ffffff",
+    "label_fg": "#cccccc",
+    "progress_bg": "#2d7d32",
+    "progress_trough": "#3c3c3c",
+}
+
+# --- Глобальное состояние ---
+pipe = None
+saved_word = ""
+device = None
+widgets_for_theme = {}
+cancel_requested = False
+last_generated_path = None
+encryption_enabled = True
+selected_model_id = MODEL_OPTIONS[0][1]
+loading_cancelled = False
+
+
+def load_model(model_id: str):
+    global pipe, device
+    try:
+        print(f"Загрузка модели: {model_id}")
+        login(Your token)
+        pipe = StableDiffusion3Pipeline.from_pretrained(
+            model_id,
+            torch_dtype=torch.float16,
+        )
+
+        if torch.cuda.is_available():
+            pipe.enable_model_cpu_offload()
+            device = "cuda"
+        elif torch.backends.mps.is_available():
+            pipe.scheduler = DPMSolverMultistepScheduler.from_config(pipe.scheduler.config)
+            pipe.enable_attention_slicing()
+            device = "mps"
+        else:
+            device = "cpu"
+        pipe = pipe.to(device)
+        print("Модель загружена.")
+    except Exception as e:
+        print(f"Ошибка загрузки модели: {e}")
+        raise
+
+
+def apply_theme(t):
+    """Применяет тему к окну и зарегистрированным виджетам."""
+    root.configure(bg=t["bg"])
+    for w in widgets_for_theme.values():
+        if w is None:
+            continue
+        if isinstance(w, tk.Frame):
+            w.configure(bg=t["bg"])
+        elif isinstance(w, tk.Label):
+            w.configure(bg=t["bg"], fg=t["label_fg"])
+        elif isinstance(w, tk.Button):
+            w.configure(bg=t["button_bg"], fg=t["button_fg"])
+        elif isinstance(w, tk.Entry):
+            w.configure(bg=t["entry_bg"], fg=t["entry_fg"], insertbackground=t["entry_fg"])
+        elif isinstance(w, tk.Checkbutton):
+            w.configure(bg=t["bg"], fg=t["label_fg"], selectcolor=t["entry_bg"],
+                        activebackground=t["bg"], activeforeground=t["label_fg"])
+
+
+def open_image(path: str):
+    """Открывает файл изображения в программе просмотра по умолчанию."""
+    path = os.path.abspath(path)
+    if not os.path.isfile(path):
+        return
+    try:
+        if sys.platform == "darwin":
+            subprocess.run(["open", path], check=False)
+        elif sys.platform == "win32":
+            os.startfile(path)
+        else:
+            subprocess.run(["xdg-open", path], check=False)
+    except Exception:
+        pass
+
+
+def update_progress_ui(step_index: int, total: int):
+    """Обновляет прогресс-бар и подпись в процентах (вызывается из главного потока)."""
+    if progress_bar is None:
+        return
+    pct = int((step_index + 1) / total * 100)
+    progress_bar["value"] = pct
+    progress_label.config(text=f"{pct}%")
+
+
+def on_generation_done(filepath, error):
+    """Вызывается в главном потоке после завершения генерации."""
+    global last_generated_path
+    if generation_panel is not None:
+        generation_panel.pack_forget()
+    if error:
+        if input_panel is not None:
+            input_panel.pack(fill=tk.X, pady=0)
+        messagebox.showerror("Ошибка алгоритма", str(error))
+        return
+    last_generated_path = filepath
+    if result_panel is not None:
+        result_panel.pack(fill=tk.X, pady=10)
+
+
+def go_back_to_input():
+    """Возврат к полю ввода и кнопке «Сгенерировать»."""
+    if result_panel is not None:
+        result_panel.pack_forget()
+    if input_panel is not None:
+        input_panel.pack(fill=tk.X, pady=0)
+
+
+def start_model_load():
+    """Переключает на экран загрузки и запускает загрузку выбранной модели."""
+    global selected_model_id, loading_cancelled
+    loading_cancelled = False
+    idx = var_model.get()
+    selected_model_id = MODEL_OPTIONS[idx][1]
+    model_selection_frame.pack_forget()
+    loading_frame.pack(fill=tk.BOTH, expand=True, pady=20)
+    loader_bar.start(40)
+    threading.Thread(target=_load_model_in_thread, daemon=True).start()
+
+
+def cancel_loading():
+    """Отмена загрузки модели — возврат к выбору модели."""
+    global loading_cancelled
+    loading_cancelled = True
+    try:
+        loader_bar.stop()
+    except Exception:
+        pass
+    loading_frame.pack_forget()
+    model_selection_frame.pack(fill=tk.BOTH, expand=True)
+
+
+def on_model_loaded(error):
+    """Вызывается в главном потоке после загрузки модели."""
+    global loading_cancelled
+    try:
+        loader_bar.stop()
+    except Exception:
+        pass
+    if loading_cancelled:
+        loading_cancelled = False
+        loading_frame.pack_forget()
+        model_selection_frame.pack(fill=tk.BOTH, expand=True)
+        return
+    if loading_panel is not None:
+        loading_panel.pack_forget()
+    if error:
+        err_label = tk.Label(root, text=f"Ошибка загрузки модели: {error}",
+                             font=("Arial", 12), bg=THEME["bg"], fg="#f14c4c",
+                             wraplength=360)
+        err_label.pack(pady=20, padx=20)
+        return
+    if input_panel is not None:
+        input_panel.pack(fill=tk.X, pady=0)
+
+
+def _load_model_in_thread():
+    """Загрузка выбранной модели в фоновом потоке."""
+    model_id = selected_model_id
+    try:
+        load_model(model_id)
+        root.after(0, lambda: on_model_loaded(None))
+    except Exception as e:
+        err_msg = str(e)
+        root.after(0, lambda: on_model_loaded(err_msg))
+
+
+def _progress_callback(pipeline, step_index, timestep, callback_kwargs):
+    """Callback pipeline: обновление UI и проверка отмены."""
+    global cancel_requested
+    if cancel_requested and pipe is not None:
+        try:
+            pipe._interrupt = True
+        except Exception:
+            pass
+    root.after(0, lambda: update_progress_ui(step_index, NUM_INFERENCE_STEPS))
+    return callback_kwargs
+
+
+def cancel_generation():
+    """Запрос отмены генерации."""
+    global cancel_requested
+    cancel_requested = True
+
+
+def _generate_in_thread():
+    """Работа в фоновом потоке: генерация и сохранение."""
+    global pipe, device, encryption_enabled
+    try:
+        now = datetime.now()
+        timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
+        message_to_hash = f"{saved_word} {timestamp}"
+        seed = int(hashlib.sha256(message_to_hash.encode()).hexdigest()[:8], 16)
+        generator = torch.Generator(device=device).manual_seed(seed)
+        if encryption_enabled:
+            numbers = [ord(c) for c in message_to_hash]
+            numbers_str = ", ".join(map(str, numbers))
+            prompt = f"complex encrypted fractal pattern, data: [{numbers_str}]"
+            #max_len = 255
+           # numbers_str = numbers_str[:max_len]
+        else:
+            prompt = saved_word
+
+        result = pipe(
+            prompt,
+            generator=generator,
+            num_inference_steps=NUM_INFERENCE_STEPS,
+            callback_on_step_end=_progress_callback,
+        )
+        if cancel_requested:
+            root.after(0, lambda: on_generation_done(None, "Генерация отменена"))
+            return
+        image = result.images[0]
+        prefix = "encrypted" if encryption_enabled else "plain"
+        filename = f"{prefix}_{seed}.png"
+        abspath = os.path.abspath(filename)
+        image.save(abspath)
+        root.after(0, lambda: on_generation_done(abspath, None))
+    except Exception as e:
+        err_msg = "Генерация отменена" if cancel_requested else str(e)
+        root.after(0, lambda: on_generation_done(None, err_msg))
+
+
+def run_algorithm():
+    global saved_word, cancel_requested, encryption_enabled
+    saved_word = entry.get().strip()
+    encryption_enabled = var_encryption.get()
+
+    if not saved_word:
+        messagebox.showwarning("Внимание", "Введите текст для генерации!")
+        return
+
+    if pipe is None:
+        messagebox.showerror("Ошибка", "Модель еще не загружена или CUDA недоступна.")
+        return
+
+    cancel_requested = False
+    prompt_display = (saved_word[:PROMPT_DISPLAY_MAX_LEN] + "..."
+                     if len(saved_word) > PROMPT_DISPLAY_MAX_LEN else saved_word)
+    label_generating_text.config(text=f"Идёт генерация картинки по промпту: {prompt_display}")
+    progress_bar["value"] = 0
+    progress_label.config(text="0%")
+    input_panel.pack_forget()
+    generation_panel.pack(fill=tk.BOTH, expand=True, pady=10)
+    threading.Thread(target=_generate_in_thread, daemon=True).start()
+
+# --- Интерфейс ---
+root = tk.Tk()
+root.title("Генератор арта — SD 3.5")
+root.geometry("420x300")
+root.configure(bg=THEME["bg"])
+
+style = ttk.Style()
+style.theme_use("clam")
+style.configure("TProgressbar", background=THEME["progress_bg"], troughcolor=THEME["progress_trough"], thickness=8)
+
+progress_frame = progress_bar = progress_label = None
+label_generating_text = generation_panel = input_panel = loading_panel = result_panel = None
+
+# Панель загрузки: сначала выбор модели, затем индикатор загрузки
+loading_panel = tk.Frame(root, bg=THEME["bg"])
+loading_panel.pack(fill=tk.BOTH, expand=True, pady=20)
+
+model_selection_frame = tk.Frame(loading_panel, bg=THEME["bg"])
+model_selection_frame.pack(fill=tk.BOTH, expand=True)
+tk.Label(model_selection_frame, text="Выберите модель", font=("Arial", 14),
+        bg=THEME["bg"], fg=THEME["label_fg"]).pack(pady=(0, 16))
+var_model = tk.IntVar(value=0)
+for i, (label, _) in enumerate(MODEL_OPTIONS):
+    rb = tk.Radiobutton(model_selection_frame, text=label, variable=var_model, value=i,
+        font=("Arial", 11), bg=THEME["bg"], fg=THEME["label_fg"],
+        selectcolor=THEME["entry_bg"], activebackground=THEME["bg"], activeforeground=THEME["label_fg"])
+    rb.pack(anchor=tk.W, padx=24, pady=4)
+tk.Button(model_selection_frame, text="Загрузить модель", command=start_model_load,
+    bg=THEME["button_bg"], fg=THEME["button_fg"], font=("Arial", 11, "bold"),
+    cursor="hand2", relief=tk.FLAT, padx=16, pady=8).pack(pady=24)
+
+loading_frame = tk.Frame(loading_panel, bg=THEME["bg"])
+tk.Label(loading_frame, text="Загружается модель…", font=("Arial", 14),
+        bg=THEME["bg"], fg=THEME["label_fg"]).pack(pady=20)
+loader_bar = ttk.Progressbar(loading_frame, length=280, mode="indeterminate")
+loader_bar.pack(pady=10)
+tk.Button(loading_frame, text="Отменить загрузку", command=cancel_loading,
+    bg=THEME["button_bg"], fg=THEME["button_fg"], font=("Arial", 10, "bold"),
+    cursor="hand2", relief=tk.FLAT, padx=12, pady=6).pack(pady=16)
+
+# Панель ввода (после загрузки модели)
+input_panel = tk.Frame(root, bg=THEME["bg"])
+label_prompt = tk.Label(input_panel, text="Prompt:", font=("Arial", 12),
+                        bg=THEME["bg"], fg=THEME["label_fg"])
+label_prompt.pack(pady=10)
+entry = tk.Entry(input_panel, width=42, bg=THEME["entry_bg"], fg=THEME["entry_fg"],
+                 insertbackground=THEME["entry_fg"], font=("Arial", 11))
+entry.pack(pady=5)
+var_encryption = tk.BooleanVar(value=True)
+chk_encryption = tk.Checkbutton(input_panel, text="Шифрование промпта", variable=var_encryption,
+    font=("Arial", 10), bg=THEME["bg"], fg=THEME["label_fg"], selectcolor=THEME["entry_bg"],
+    activebackground=THEME["bg"], activeforeground=THEME["label_fg"])
+chk_encryption.pack(pady=8)
+btn_run = tk.Button(input_panel, text="Сгенерировать", command=run_algorithm,
+    bg=THEME["button_bg"], fg=THEME["button_fg"], font=("Arial", 11, "bold"),
+    cursor="hand2", relief=tk.FLAT, padx=16, pady=6)
+btn_run.pack(pady=20)
+
+# Панель генерации (прогресс и отмена)
+generation_panel = tk.Frame(root, bg=THEME["bg"])
+label_generating_text = tk.Label(generation_panel, text="Идёт генерация…", font=("Arial", 11),
+    bg=THEME["bg"], fg=THEME["label_fg"], wraplength=380, justify=tk.LEFT)
+label_generating_text.pack(pady=(10, 6))
+progress_frame = tk.Frame(generation_panel, bg=THEME["bg"])
+progress_label = tk.Label(progress_frame, text="0%", font=("Arial", 10),
+    bg=THEME["bg"], fg=THEME["label_fg"])
+progress_label.pack(pady=(0, 4))
+progress_bar = ttk.Progressbar(progress_frame, length=320, mode="determinate")
+progress_bar.pack(pady=(0, 4))
+progress_frame.pack(pady=6)
+btn_cancel = tk.Button(generation_panel, text="Отменить", command=cancel_generation,
+    bg=THEME["button_bg"], fg=THEME["button_fg"], font=("Arial", 10, "bold"),
+    cursor="hand2", relief=tk.FLAT, padx=12, pady=4)
+btn_cancel.pack(pady=12)
+
+# Панель результата
+result_panel = tk.Frame(root, bg=THEME["bg"])
+tk.Label(result_panel, text="Готово!", font=("Arial", 12),
+    bg=THEME["bg"], fg=THEME["label_fg"]).pack(pady=(10, 8))
+btn_show_image = tk.Button(result_panel, text="Показать картинку",
+    command=lambda: open_image(last_generated_path) if last_generated_path else None,
+    bg=THEME["button_bg"], fg=THEME["button_fg"], font=("Arial", 10, "bold"),
+    cursor="hand2", relief=tk.FLAT, padx=12, pady=4)
+btn_show_image.pack(pady=6)
+btn_generate_again = tk.Button(result_panel, text="Сгенерировать ещё раз", command=go_back_to_input,
+    bg=THEME["button_bg"], fg=THEME["button_fg"], font=("Arial", 10, "bold"),
+    cursor="hand2", relief=tk.FLAT, padx=12, pady=4)
+btn_generate_again.pack(pady=6)
+
+widgets_for_theme["label_prompt"] = label_prompt
+widgets_for_theme["entry"] = entry
+widgets_for_theme["btn_run"] = btn_run
+widgets_for_theme["chk_encryption"] = chk_encryption
+widgets_for_theme["progress_label"] = progress_label
+widgets_for_theme["progress_frame"] = progress_frame
+apply_theme(THEME)
+
+root.mainloop()
